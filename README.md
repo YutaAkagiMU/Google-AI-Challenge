@@ -17,6 +17,12 @@ docker compose exec app find storage/framework storage/logs bootstrap/cache -typ
 
 既存の環境で APP_KEY を設定済みの場合、key:generate は省略してください。2回目以降は `docker compose up -d web` で起動します。[localhost](http://localhost/) を開き、「渋谷デモを試す」で一連の操作を試せます。ゲームはデータベースのマイグレーションやフロントエンドのビルドを必要としません。地図タイルの表示にはインターネット接続が必要です。
 
+## Render で提出用 URL を作る
+
+Web Service の Language に Docker を選び、公開したいブランチを指定します。Root Directory は空欄、Dockerfile Path は `./Dockerfile`、Docker Command は空欄にします。ゲームの画面と API はこのコンテナ単体で動きます。Render が発行する HTTPS URL を開いて動作を確認してください。
+
+初期設定ではアプリキーを起動時に生成します。再起動するとプレイ中の探索は引き継がれません。
+
 ## 同じ Wi-Fi のスマートフォンで開く
 
 PC で Docker を起動した状態で、スマートフォンを同じ Wi-Fi に接続します。Windows の Wi-Fi の IPv4 アドレスが 192.168.3.9 の場合、デモは `http://192.168.3.9/` で遊べます。
