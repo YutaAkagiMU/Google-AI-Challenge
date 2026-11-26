@@ -23,6 +23,7 @@ Route::prefix('walk')->controller(WalkController::class)->group(function () {
     Route::post('/start', 'start')->block();
     Route::get('/{round}/photo', 'photo')->block();
     Route::post('/{round}/distance', 'distance')->block();
+    Route::post('/{round}/hint', 'hint')->block();
     Route::post('/{round}/answer', 'answer')->block();
 });
 

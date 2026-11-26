@@ -19,7 +19,10 @@ async function post(path, data) {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
         if (response.status === 419) throw new Error('セッションが切れました。ページを再読み込みしてください。');
-        throw new Error(response.status < 500 && payload.message || '通信できませんでした。もう一度お試しください。');
+        if (response.status === 503 && typeof payload.message === 'string') throw new Error(payload.message);
+        const error = new Error(response.status < 500 && payload.message || '通信できませんでした。もう一度お試しください。');
+        if (path === 'start' && response.status === 422) error.retryMinutes = payload.retryMinutes;
+        throw error;
     }
     return payload;
 }
@@ -36,6 +39,11 @@ function getFix() {
     if (!navigator.geolocation || !window.isSecureContext) throw new Error('位置情報の取得には HTTPS または localhost が必要です。');
     return new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
         p => resolve(readFix(p)), e => reject(new Error(gpsError(e))), gpsOptions));
+}
+function currentFix(session) {
+    const point = session.location;
+    const recent = Date.now() - point.timestamp <= 15000 && point.accuracy <= 80;
+    return session.demo || recent ? point : getFix();
 }
 function marker(point, style, title, letter) {
     const icon = L.divIcon({className: '', html: '<span class="pin ' + style + '">' + letter + '</span>', iconSize: [26,26], iconAnchor: [13,13]});
@@ -68,41 +76,87 @@ async function updateLocation(point, session) {
     try {
         const data = await post(session.round + '/distance', point);
         if (game === session && session.location === point && phase !== 'result') {
-            message('distance', data.distance + ' m');
-            message('gameMessage');
+            const trends = {
+                closer: '近づきました',
+                farther: '遠ざかりました',
+                steady: '大きな変化なし',
+                uncertain: 'GPSの精度が不足しています'
+            };
+            message('distance', trends[data.trend]);
         }
     } catch (error) {
         if (game === session && phase !== 'result') message('gameMessage', error.message);
     }
 }
+function renderHintButtons(session) {
+    el('directionHint').disabled = Boolean(session.hintPending);
+    el('distanceHint').disabled = Boolean(session.hintPending) || session.distanceHintsRemaining === 0;
+    message('distanceHint', '距離を見る（残り' + session.distanceHintsRemaining + '回）');
+}
+
+async function requestHint(kind) {
+    const session = game;
+    if (!session || session.hintPending || phase === 'submitting' || phase === 'result') return;
+    if (kind === 'distance' && session.distanceHintsRemaining === 0) return;
+
+    session.hintPending = true;
+    renderHintButtons(session);
+    message('hintMessage', 'ヒントを確認中…');
+    try {
+        const fix = await currentFix(session);
+        if (game !== session || phase === 'result') return;
+        const result = await post(session.round + '/hint', {...fix, kind});
+        if (game === session && phase !== 'result') {
+            session.distanceHintsRemaining = result.distanceHintsRemaining;
+            message('hintMessage', result.message);
+        }
+    } catch (error) {
+        if (game === session && phase !== 'result') message('hintMessage', error.message);
+    } finally {
+        session.hintPending = false;
+        if (game === session) renderHintButtons(session);
+    }
+}
+
 function renderPhase(next) {
     phase = next;
     const answer = next === 'answer', result = next === 'result';
     show('hintBox', !result); show('resultInfo', result); show('score', result);
     show('back', answer); show('pinHere', answer);
     message('gameTitle', result ? '今回の探索結果' : answer ? 'ここが正解地点？' : 'この景色を探そう');
-    message('distanceLabel', result ? '回答ピンと正解地点の距離' : '目的地までの直線距離');
+    message('distanceLabel', result ? '回答ピンと正解地点の距離' : '目的地への近づき方');
     message('action', result ? 'もう一度遊ぶ' : answer ? 'ここで回答を確定' : '回答する');
     el('action').disabled = answer && !pin;
     message('instruction', result ? '「正」が正解地点、「予」があなたの回答です。' : answer ? '地図をタップしてピンを置いてください。ピンから60 m以内で回答できます。' :
-        game.demo ? 'デモでは地図をタップすると、その地点まで歩いたことになります。' : '青い点が現在地です。写真と残りの距離を手がかりに歩いてみましょう。');
+        game.demo ? 'デモでは地図をタップすると、その地点まで歩いたことになります。' : '青い点が現在地です。写真と方角を手がかりに歩いてみましょう。');
 }
 async function start(demo) {
     if (startPending) return;
     startPending = true; el('start').disabled = el('demo').disabled = true;
+    show('retrySearch', false);
     message('startMessage', demo ? '写真を準備中…' : '現在地を取得中…');
     try {
         if (!window.L) throw new Error('地図を読み込めません。ページを再読み込みしてください。');
         const form = new FormData(el('setup'));
         const fix = demo ? {} : await getFix();
+        if (!demo) message('startMessage', '現在地の周辺で写真を探しています…');
         const session = await post('start', {minutes: Number(form.get('minutes')), era: form.get('era'), demo, ...fix});
-        message('photoCredit', session.credit);
+        const photoYear = session.photoYear ? session.photoYear + '年撮影 · ' : '';
+        message('photoCredit', photoYear + session.credit);
+        if (session.photoLicenseUrl) {
+            const link = document.createElement('a');
+            link.href = session.photoLicenseUrl; link.textContent = '利用条件';
+            el('photoCredit').append(' · ', link);
+        }
         session.demo = demo; session.location = demo ? session.origin : fix;
         game = session; pin = null;
-        message('startMessage'); message('gameMessage'); message('eraLabel', form.get('era') === 'modern' ? '現代の写真' : '昭和14年の街角 · 写真と同じ方向を眺められる歩道を探そう');
+        const eraLabel = form.get('era') === 'modern' ? '現代の写真' : '昭和の写真';
+        message('startMessage'); message('gameMessage');
+        message('eraLabel', session.comparisonCredit ? '昭和14年の街角 · 写真と同じ方向を眺められる歩道を探そう' : eraLabel);
         message('mode', demo ? '渋谷デモ' : '現地探索');
         show('home', false); show('play', true); show('imageError', false);
-        el('hints').replaceChildren(); el('hint').disabled = !session.hints.length; message('hint','ヒントを見る');
+        el('hints').replaceChildren(); el('hint').disabled = !session.hints.length; message('hint','写真のヒント');
+        message('hintMessage'); renderHintButtons(session);
         el('clueImage').src = '/walk/' + session.round + '/photo';
         map = L.map('map').setView(coords(session.location),16);
         const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -115,13 +169,21 @@ async function start(demo) {
             if (phase === 'answer') setPin(point);
             if (phase === 'explore' && demo) updateLocation(point, session);
         });
-        renderPhase('explore'); message('tileMessage'); message('distance', session.distance + ' m');
+        renderPhase('explore'); message('tileMessage'); message('distance', '移動すると変化を表示');
         if (!demo) watch = navigator.geolocation.watchPosition(p => updateLocation(readFix(p), session),
             e => { if (game === session) message('gameMessage',gpsError(e)); }, gpsOptions);
         window.scrollTo(0,0); el('gameTitle').focus();
     } catch (error) {
         if (game) home();
         message('startMessage', error.message);
+        if (error.retryMinutes) {
+            message('retrySearch', error.retryMinutes + '分で探す');
+            el('retrySearch').onclick = () => {
+                el('setup').elements.namedItem('minutes').value = String(error.retryMinutes);
+                start(demo);
+            };
+            show('retrySearch', true);
+        }
     } finally {
         startPending = false; el('start').disabled = el('demo').disabled = false;
     }
@@ -152,6 +214,8 @@ function displayResult(result) {
 el('setup').onsubmit = event => { event.preventDefault(); start(false); };
 el('demo').onclick = () => start(true);
 el('quit').onclick = home;
+el('directionHint').onclick = () => requestHint('direction');
+el('distanceHint').onclick = () => requestHint('distance');
 el('hint').onclick = () => {
     const index = el('hints').children.length;
     const li = document.createElement('li'); li.textContent = game.hints[index]; el('hints').append(li);
@@ -182,8 +246,7 @@ el('action').onclick = async () => {
     phase = 'submitting'; el('action').disabled = el('pinHere').disabled = el('back').disabled = true;
     message('gameMessage','回答を確認中…');
     try {
-        const recent = Date.now() - session.location.timestamp <= 15000 && session.location.accuracy <= 80;
-        const fix = session.demo || recent ? session.location : await getFix();
+        const fix = await currentFix(session);
         if (game !== session) return;
         const result = await post(session.round + '/answer', {...fix,pin:chosen});
         if (game === session) { message('gameMessage'); displayResult(result); }
@@ -193,4 +256,10 @@ el('action').onclick = async () => {
         el('pinHere').disabled = el('back').disabled = false;
     }
 };
-el('setup').addEventListener('change', () => show('eraNote', new FormData(el('setup')).get('era') === 'showa'));
+el('setup').addEventListener('change', () => {
+    show('eraNote', new FormData(el('setup')).get('era') === 'showa');
+    if (!el('retrySearch').hidden) {
+        show('retrySearch', false);
+        message('startMessage');
+    }
+});
